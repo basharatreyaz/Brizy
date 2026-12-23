@@ -1,5 +1,7 @@
 <?php
 
+require_once __DIR__ . '/chunked-page-upload.php';
+
 class Brizy_Editor_API extends Brizy_Admin_AbstractApi
 {
 
@@ -7,6 +9,7 @@ class Brizy_Editor_API extends Brizy_Admin_AbstractApi
     const AJAX_GET_POST_INFO = '_get_post_info';
     const AJAX_GET = '_editor_get_items';
     const AJAX_UPDATE = '_update_item';
+    const AJAX_UPDATE_CHUNK = '_update_item_chunk';
     const AJAX_GET_PROJECT = '_get_project';
     const AJAX_SET_PROJECT = '_set_project';
     const AJAX_LOCK_PROJECT = '_lock_project';
@@ -82,6 +85,7 @@ class Brizy_Editor_API extends Brizy_Admin_AbstractApi
         add_action($p . self::AJAX_GET, array($this, 'get_item'));
         add_action($p . self::AJAX_GET_POST_INFO, array($this, 'get_post_info'));
         add_action($p . self::AJAX_UPDATE, array($this, 'update_item'));
+        add_action($p . self::AJAX_UPDATE_CHUNK, array($this, 'upload_item_chunk'));
         add_action($p . self::AJAX_GET_PROJECT, array($this, 'get_project'));
         add_action($p . self::AJAX_SET_PROJECT, array($this, 'set_project'));
         add_action($p . self::AJAX_LOCK_PROJECT, array($this, 'lock_project'));
@@ -479,10 +483,66 @@ class Brizy_Editor_API extends Brizy_Admin_AbstractApi
     /**
      * @internal
      **/
+    /**
+     * Upload one bounded part of a page save. Never mutate page content here.
+     * WordPress nonce, editor version and per-post capabilities are checked
+     * on every request, not just when the final page is committed.
+     */
+    public function upload_item_chunk()
+    {
+        try {
+            $this->verifyAuthorization(self::nonce);
+            $postId = (int) $this->param('post');
+            if ($postId !== (int) $this->post->getWpPostId() ||
+                !current_user_can('edit_post', $postId)) {
+                $this->error(403, 'Unauthorized post save.');
+            }
+
+            Brizy_Editor_Chunked_Page_Upload::store(
+                $this->param('uploadId'),
+                $postId,
+                $this->param('part'),
+                $this->param('total'),
+                wp_unslash($this->param('chunk'))
+            );
+            $this->success(array('part' => (int) $this->param('part')));
+        } catch (InvalidArgumentException $e) {
+            $this->error(400, $e->getMessage());
+        } catch (Exception $e) {
+            Brizy_Logger::instance()->exception($e);
+            $this->error(500, 'Unable to save page chunk.');
+        }
+    }
+
     public function update_item()
     {
         try {
             $this->verifyAuthorization(self::nonce);
+
+            if ($this->param('uploadId') !== null) {
+                $postId = (int) $this->param('post');
+                if ($postId !== (int) $this->post->getWpPostId() ||
+                    !current_user_can('edit_post', $postId)) {
+                    $this->error(403, 'Unauthorized post save.');
+                }
+
+                $uploadId = $this->param('uploadId');
+                try {
+                    $data = Brizy_Editor_Chunked_Page_Upload::restore(
+                        $uploadId, $postId, $this->param('expectedLength')
+                    );
+                    Brizy_Editor_Chunked_Page_Upload::clear($uploadId, $postId);
+                } catch (InvalidArgumentException $e) {
+                    $this->error(400, $e->getMessage());
+                }
+
+                // WordPress ordinarily adds magic quotes to incoming request
+                // values. Preserve that convention for the existing save flow,
+                // which applies stripslashes() to JSON and status fields.
+                foreach ($data as $key => $value) {
+                    $_REQUEST[$key] = wp_slash($value);
+                }
+            }
             $data = $this->sanitizeJson(stripslashes($this->param('data')));
             $atemplate = $this->param('template');
             $dependencies = json_decode(stripslashes($this->param('dependencies')));
