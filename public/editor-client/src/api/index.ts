@@ -828,13 +828,96 @@ export const updatePage = (
     is_autosave: `${is_autosave}`
   });
 
-  return persistentRequest<Page>(url, { method: "POST", body }).then((d) => {
-    if (!d.ok) {
-      throw new Error(t("Fail to update page"));
+  // Keep the existing transport for ordinary pages. Large URL-encoded
+  // requests are split before they reach ModSecurity/PHP request-body limits.
+  const encoded = body.toString();
+  if (encoded.length <= 2 * 1024 * 1024) {
+    return persistentRequest<Page>(url, { method: "POST", body }).then((d) => {
+      if (!d.ok) {
+        throw new Error(t("Fail to update page"));
+      }
+
+      return d.data;
+    });
+  }
+
+  return (async () => {
+    // The transport string is ASCII (URLSearchParams percent-encodes UTF-8),
+    // so slicing it does not split multibyte characters. The backend joins
+    // the exact transport bytes *before* decoding the individual fields.
+    const chunkSize = 512 * 1024;
+    const total = Math.ceil(encoded.length / chunkSize);
+    if (total > 64) {
+      throw new Error(t("Page is too large to save"));
     }
 
-    return d.data;
-  });
+    const uploadId = Array.from(
+      window.crypto.getRandomValues(new Uint8Array(16))
+    )
+      .map((value) => value.toString(16).padStart(2, "0"))
+      .join("");
+
+    const chunkUrl = makeUrl(_url, {
+      action: `${actions.updatePage}_chunk`,
+      version: editorVersion,
+      hash,
+      post: id
+    });
+
+    const send = async (target: string, payload: URLSearchParams) => {
+      // A failed response must not be mistaken for an accepted chunk.
+      const response = await request(target, { method: "POST", body: payload });
+      if (!response.ok) {
+        throw new Error(t("Fail to update page"));
+      }
+
+      const json = await response.json();
+      if (!json.success) {
+        throw new Error(t("Fail to update page"));
+      }
+
+      return json.data;
+    };
+
+    for (let part = 0; part < total; part++) {
+      const chunk = encoded.slice(part * chunkSize, (part + 1) * chunkSize);
+      const payload = new URLSearchParams({
+        uploadId,
+        part: `${part}`,
+        total: `${total}`,
+        chunk
+      });
+
+      // Retrying the same part is idempotent: the server replaces that
+      // part without committing any content until the final save request.
+      let sent = false;
+      for (let attempt = 0; attempt < 3 && !sent; attempt++) {
+        try {
+          await send(chunkUrl, payload);
+          sent = true;
+        } catch (error) {
+          if (attempt === 2) {
+            throw error;
+          }
+        }
+      }
+    }
+
+    const commitUrl = makeUrl(_url, {
+      action: actions.updatePage,
+      version: editorVersion,
+      hash,
+      post: id
+    });
+
+    return send(
+      commitUrl,
+      new URLSearchParams({
+        uploadId,
+        expectedLength: `${encoded.length}`
+      })
+    );
+  })();
 };
 
 //#endregion
